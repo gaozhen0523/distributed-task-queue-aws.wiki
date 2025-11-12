@@ -199,6 +199,10 @@ retry_count | delay
   --name redis-local \
   -p 6379:6379 \
   redis:7
+
+#if already exists
+docker start redis-local
+
 </code></pre>
 <p>检查是否存活：</p>
 <pre><code class="language-bash">redis-cli ping
