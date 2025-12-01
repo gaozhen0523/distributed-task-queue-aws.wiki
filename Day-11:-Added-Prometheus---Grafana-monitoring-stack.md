@@ -552,4 +552,182 @@ Prometheus → Grafana → 自定义指标 → 可视化 → p95 → 任务耗�
 如果你愿意，我可以帮你把 **监控体系** 做成一个 **独立页面写进两个项目的 ARCHITECTURE.md**。
 
 随时继续下一步 🚀
+啊——明白了！
+你说的不是 Prometheus 展示的问题，
+**是 `/metrics` 这个 endpoint 本身就没有累积到数据，Histogram 的 bucket 全是 0。**
+
+也就是说：
+
+⚠️ **即使不跑 Prometheus，仅仅访问 API 的 /metrics，worker 的 histogram 全是 0**
+→ 说明 **observe_task_latency() 根本没执行，或者执行后数据没写到 registry。**
+
+我们根据你贴的代码和结果，问题非常清晰：
+
+---
+
+# ✅ Root Cause：worker 和 API 各自运行在不同进程 → 但你用了同一个 registry 对象
+
+你的项目结构是这样：
+
+```
+API                (FastAPI 进程)
+  - expose /metrics
+  - registry (进程1)
+
+Worker             (python -m services.worker.main)
+  - call observe_task_latency
+  - registry (进程2)
+```
+
+关键点：
+
+> **Prometheus_client 的 registry 完全是进程内内存变量，不会跨进程共享。**
+
+所以发生了：
+
+### Worker 进程里
+
+* observe_task_latency() 写入 registry
+* registry 在 “worker 这个进程” 的内存里
+* 你访问的是 **API 的 /metrics**（进程 1）
+* API 进程的 registry 里没有 worker 写的内容 → 全是 0
+
+‼️ 这就是为什么：
+
+* api_latency_seconds_* 有数（因为 API 自己在写）
+* task_processing_seconds_* 全是 0（因为 worker 写在另一个进程，不在 API 的 registry）
+
+而你看 `/metrics` 用的是：
+
+```
+return Response(generate_latest(registry))
+```
+
+这是 **API 进程里的 registry**，而不是 worker 写的那个。
+
+---
+
+# 🔥 来，用一句话总结真相：
+
+> 你现在这样架构，**worker 写的 metrics 和 API 暴露的 metrics 根本不是同一个 registry**。
+
+---
+
+# 🧨 这不是 Prometheus 的问题
+
+这是 Python 多进程导致的 **registry 不共享问题**。
+
+你即使不启动 Prometheus、
+访问 `/metrics` 看到的数据，
+永远只包含 API 在记录的指标。
+
+worker 的 histogram 永远是 0。
+
+---
+
+# 🎯 那怎么办？三种解决方案（按推荐顺序）
+
+---
+
+## ✅ **方案 A（最佳实践）：让 Worker 自己暴露一个 /metrics 端口（强烈推荐）**
+
+Worker 单独开一个 HTTP 服务器（FastAPI / Flask 都行），暴露自己的 metrics：
+
+```
+worker ----> /metrics (8010)
+api    ----> /metrics (8001)
+prometheus.yml scrape both
+```
+
+这是业界标准（Celery、Sidekiq、Kafka Connect 全这样）
+
+### Worker metrics server 示例：
+
+`services/worker/metrics_api.py`
+
+```python
+from fastapi import FastAPI, Response
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from libs.metrics.prom_metrics import registry
+
+app = FastAPI()
+
+@app.get("/metrics")
+def metrics():
+    return Response(
+        generate_latest(registry),
+        media_type=CONTENT_TYPE_LATEST,
+    )
+```
+
+然后 worker 启动两个线程：
+
+```python
+# 启动 worker loop
+threading.Thread(target=worker_loop, daemon=True).start()
+
+# 启动 metrics server
+uvicorn.run("services.worker.metrics_api:app", host="0.0.0.0", port=8010)
+```
+
+这下 worker 的 latency histogram 立刻就能看到值。
+
+---
+
+## 🟡 **方案 B：worker 把 latency 写到 Redis，由 API 聚合后暴露**
+
+即：
+
+```
+worker → latency → redis  
+api /metrics → 读取 redis → 输出 histogram
+```
+
+适合多 worker 进程聚合。
+
+---
+
+## 🔴 **方案 C（不推荐）：把 worker 和 API 跑在一个进程里**
+
+你现在 worker 是 while True loop，不适合合并。
+
+---
+
+# 🧪 如何验证你当前问题？（一秒验证）
+
+### 在 worker 进程里加打印：
+
+```python
+print("latency observed", time.time() - t0)
+observe_task_latency(time.time() - t0)
+```
+
+你会看到 worker 有日志输出：
+
+```
+latency observed 3.002312
+```
+
+但 `/metrics` 里仍然是：
+
+```
+task_processing_seconds_bucket{le="0.5"} 0
+task_processing_seconds_count 0
+```
+
+→ 因为这两个不是同一个 registry。
+
+---
+
+# ✅ 结论（最关键一行）
+
+> **你访问的 `/metrics` 属于 API 进程，它无法看到 worker 进程的 histogram 数据。**
+
+你需要让 worker 自己暴露 `/metrics` 或将 metrics 汇总。
+
+---
+
+如果你愿意，我可以现在帮你修改 worker，让它**10 行代码**就能运行自己的 `/metrics` 端口。
+
+要做吗？ 🚀
 
